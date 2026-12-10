@@ -237,7 +237,12 @@ let usingSameOriginProxy = false;
 const shouldPreferSameOriginProxy = (): boolean => {
   if (typeof window === 'undefined') return false;
   const host = window.location.hostname || '';
-  return host.endsWith('.run.app') || host.endsWith('.web.app') || usingSameOriginProxy;
+  return (
+    host.endsWith('.run.app') ||
+    host.endsWith('.web.app') ||
+    host.endsWith('.vercel.app') ||
+    usingSameOriginProxy
+  );
 };
 
 const getEffectiveClientEndpoint = (): string => {
@@ -833,19 +838,207 @@ const upsertAppwriteDocument = async (
   }
 };
 
+const uint8ArrayToBase64 = (bytes: Uint8Array): string => {
+  let binary = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    const sub = bytes.subarray(i, i + CHUNK);
+    binary += String.fromCharCode(...sub);
+  }
+  return btoa(binary);
+};
+
+const base64ToUint8Array = (b64: string): Uint8Array => {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+};
+
+const gzipTextToUint8Array = async (
+  text: string
+): Promise<{ bytes: Uint8Array; compressed: 'gzip' | 'none' }> => {
+  const rawBytes = new TextEncoder().encode(text);
+  if (typeof CompressionStream === 'undefined') {
+    return { bytes: rawBytes, compressed: 'none' };
+  }
+  try {
+    const cs = new CompressionStream('gzip');
+    const writer = cs.writable.getWriter();
+    await writer.write(rawBytes);
+    await writer.close();
+    const outBuf = await new Response(cs.readable).arrayBuffer();
+    return { bytes: new Uint8Array(outBuf), compressed: 'gzip' };
+  } catch {
+    return { bytes: rawBytes, compressed: 'none' };
+  }
+};
+
+const gunzipUint8ArrayToText = async (bytes: Uint8Array, compressed?: string): Promise<string> => {
+  if (compressed === 'gzip' && typeof DecompressionStream !== 'undefined') {
+    const ds = new DecompressionStream('gzip');
+    const writer = ds.writable.getWriter();
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    await writer.write(copy);
+    await writer.close();
+    return await new Response(ds.readable).text();
+  }
+  return new TextDecoder().decode(bytes);
+};
+
+const fastHashString = (str: string): string => {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + i;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${str.length}:${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`;
+};
+
+let lastUploadedBucketSnapshotId: string | null = null;
+const lastSyncedGzipSliceHashes = new Map<string, string>();
+let lastSyncedRawSliceCount = 0;
+
+const fetchChunkDocumentsInBatches = async (
+  prefix: string,
+  count: number,
+  batchSize = 12
+): Promise<Array<any | null>> => {
+  const results: Array<any | null> = [];
+  for (let i = 0; i < count; i += batchSize) {
+    const batch = await Promise.all(
+      Array.from({ length: Math.min(batchSize, count - i) }, (_, offset) =>
+        databases
+          .getDocument(APPWRITE_DATABASE_ID, APPWRITE_COLLECTION_ID, `${prefix}${i + offset}`)
+          .catch(() => null)
+      )
+    );
+    results.push(...batch);
+  }
+  return results;
+};
+
+const uploadBucketSnapshotFile = async (
+  bytes: Uint8Array,
+  compressed: 'gzip' | 'none'
+): Promise<string> => {
+  const fileId = `snap_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const fileName = compressed === 'gzip' ? 'kaleheywet_snapshot.json.gz' : 'kaleheywet_snapshot.json';
+  const mimeType = compressed === 'gzip' ? 'application/gzip' : 'application/json';
+  const file = new File([copy.buffer], fileName, { type: mimeType });
+  const perms = [
+    Permission.read(Role.any()),
+    Permission.delete(Role.any()),
+    Permission.read(Role.users()),
+    Permission.delete(Role.users())
+  ];
+  try {
+    await storage.createFile(APPWRITE_BUCKET_ID, fileId, file, perms);
+  } catch (err) {
+    if (err instanceof AppwriteException && err.code === 400) {
+      const msg = String(err.message || '').toLowerCase();
+      if (msg.includes('permission') || msg.includes('role')) {
+        await storage.createFile(APPWRITE_BUCKET_ID, fileId, file);
+        return fileId;
+      }
+    }
+    throw err;
+  }
+  return fileId;
+};
+
 const writeAppDataToAppwrite = async (payload: any): Promise<void> => {
   const cleanPayload = stripUndefinedForAppwrite(payload);
   const clientId = String(cleanPayload?._syncMeta?.clientId || CLIENT_SESSION_ID);
   const fullSerialized = JSON.stringify({ ...cleanPayload, _membersChunkCount: 0 });
+  const totalBytes = getUtf8ByteLength(fullSerialized);
 
-  if (getUtf8ByteLength(fullSerialized) <= MAX_DOC_UTF8_BYTES) {
+  if (totalBytes <= MAX_DOC_UTF8_BYTES) {
     await upsertAppwriteDocument(DB_KEY, fullSerialized, clientId);
     return;
   }
 
-  // Universal UTF-8 byte-safe chunking so large Amharic datasets stay well under Appwrite's 65,535-byte column limit
+  // Primary ultra-fast path: upload ONE gzipped snapshot file to Appwrite Storage Bucket (~0.4 MB instead of 93 DB rows)
+  const { bytes: gzBytes, compressed } = await gzipTextToUint8Array(fullSerialized);
+  if (isAppwriteBucketConfigured()) {
+    try {
+      const newFileId = await uploadBucketSnapshotFile(gzBytes, compressed);
+      const manifestStr = JSON.stringify({
+        __bucketSnapshot: true,
+        fileId: newFileId,
+        compressed,
+        totalBytes,
+        _syncMeta: cleanPayload._syncMeta || null
+      });
+      await upsertAppwriteDocument(DB_KEY, manifestStr, clientId);
+
+      const previousFileId = lastUploadedBucketSnapshotId;
+      lastUploadedBucketSnapshotId = newFileId;
+      if (previousFileId && previousFileId !== newFileId) {
+        void storage.deleteFile(APPWRITE_BUCKET_ID, previousFileId).catch(() => {});
+      }
+      return;
+    } catch (bucketErr) {
+      console.warn('Bucket snapshot fallback to compressed DB chunks:', bucketErr);
+    }
+  }
+
+  // Fallback path: gzip+base64 chunks (~14 chunks vs 93) with slice hash diffing so only changed chunks upload
+  if (compressed === 'gzip') {
+    const b64 = uint8ArrayToBase64(gzBytes);
+    const slices = splitStringByUtf8Bytes(b64, CHUNK_SLICE_UTF8_BYTES);
+    const dirtyIndices: number[] = [];
+    const nextHashes = new Map<string, string>();
+    const forceAll = slices.length !== lastSyncedRawSliceCount;
+
+    slices.forEach((slice, idx) => {
+      const docId = `${DB_KEY}_g_${idx}`;
+      const h = fastHashString(slice);
+      nextHashes.set(docId, h);
+      if (forceAll || lastSyncedGzipSliceHashes.get(docId) !== h) {
+        dirtyIndices.push(idx);
+      }
+    });
+
+    const BATCH_SIZE = 8;
+    for (let i = 0; i < dirtyIndices.length; i += BATCH_SIZE) {
+      const batch = dirtyIndices.slice(i, i + BATCH_SIZE);
+      await Promise.all(
+        batch.map((idx) =>
+          upsertAppwriteDocument(
+            `${DB_KEY}_g_${idx}`,
+            JSON.stringify({ __chunkIdx: idx, data: slices[idx] }),
+            clientId
+          )
+        )
+      );
+    }
+
+    const manifestStr = JSON.stringify({
+      __gzipChunkedPayload: true,
+      chunkCount: slices.length,
+      totalBytes,
+      _syncMeta: cleanPayload._syncMeta || null
+    });
+    await upsertAppwriteDocument(DB_KEY, manifestStr, clientId);
+    lastSyncedRawSliceCount = slices.length;
+    lastSyncedGzipSliceHashes.clear();
+    nextHashes.forEach((v, k) => lastSyncedGzipSliceHashes.set(k, v));
+    return;
+  }
+
+  // Plain UTF-8 byte-safe chunking fallback
   const slices = splitStringByUtf8Bytes(fullSerialized, CHUNK_SLICE_UTF8_BYTES);
-  const BATCH_SIZE = 4;
+  const BATCH_SIZE = 8;
   for (let i = 0; i < slices.length; i += BATCH_SIZE) {
     const batch = slices.slice(i, i + BATCH_SIZE);
     await Promise.all(
@@ -862,23 +1055,76 @@ const writeAppDataToAppwrite = async (payload: any): Promise<void> => {
   const manifestStr = JSON.stringify({
     __chunkedPayload: true,
     chunkCount: slices.length,
-    totalBytes: getUtf8ByteLength(fullSerialized),
+    totalBytes,
     _syncMeta: cleanPayload._syncMeta || null
   });
   await upsertAppwriteDocument(DB_KEY, manifestStr, clientId);
 };
 
+const downloadBucketSnapshotJson = async (fileId: string, compressed?: string): Promise<any | null> => {
+  if (!isAppwriteBucketConfigured() || !fileId) return null;
+  const endpoint = getEffectiveClientEndpoint();
+  const url = `${endpoint}/storage/buckets/${encodeURIComponent(
+    APPWRITE_BUCKET_ID
+  )}/files/${encodeURIComponent(fileId)}/download`;
+  const headers: Record<string, string> = {
+    'X-Appwrite-Project': APPWRITE_PROJECT_ID
+  };
+  if (typeof window !== 'undefined' && window.localStorage) {
+    const cookieFallback = window.localStorage.getItem('cookieFallback');
+    if (cookieFallback) {
+      headers['X-Fallback-Cookies'] = cookieFallback;
+    }
+  }
+  const resp = await fetch(url, { headers, credentials: 'include' });
+  if (!resp.ok) return null;
+  const buf = new Uint8Array(await resp.arrayBuffer());
+  const text = await gunzipUint8ArrayToText(buf, compressed);
+  if (text.trim().startsWith('{')) {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === 'object') {
+      lastUploadedBucketSnapshotId = fileId;
+      return parsed;
+    }
+  }
+  return null;
+};
+
 const readChunksFromAppwrite = async (parsedMain: any): Promise<any> => {
-  // 1. Reassemble universal UTF-8 byte-chunked payload if present
+  // 1. Storage Bucket Snapshot (fast single-file read)
+  if (parsedMain?.__bucketSnapshot === true && typeof parsedMain?.fileId === 'string') {
+    const snap = await downloadBucketSnapshotJson(parsedMain.fileId, parsedMain.compressed).catch(() => null);
+    if (snap) return snap;
+  }
+
+  // 2. Gzip+Base64 chunked DB payload
+  const gzipCount = Number(parsedMain?.__gzipChunkCount || parsedMain?.chunkCount || 0);
+  if (parsedMain?.__gzipChunkedPayload === true && gzipCount > 0) {
+    const partDocs = await fetchChunkDocumentsInBatches(`${DB_KEY}_g_`, gzipCount, 12);
+    const b64 = partDocs
+      .map((docSnap) => {
+        if (!docSnap) return '';
+        const parsedPart = parseDocumentPayload(docSnap);
+        return typeof parsedPart?.data === 'string' ? parsedPart.data : '';
+      })
+      .join('');
+    if (b64) {
+      try {
+        const text = await gunzipUint8ArrayToText(base64ToUint8Array(b64), 'gzip');
+        const reassembled = JSON.parse(text);
+        if (reassembled && typeof reassembled === 'object') {
+          return reassembled;
+        }
+      } catch {
+        // fall through
+      }
+    }
+  }
+
+  // 3. Reassemble universal UTF-8 byte-chunked payload if present (batched 12 at a time)
   const envelopeCount = Number(parsedMain?.__chunkCount || parsedMain?.chunkCount || 0);
   if (parsedMain?.__chunkedPayload === true && envelopeCount > 0) {
-    const partDocs = await Promise.all(
-      Array.from({ length: envelopeCount }, (_, idx) =>
-        databases
-          .getDocument(APPWRITE_DATABASE_ID, APPWRITE_COLLECTION_ID, `${DB_KEY}_p_${idx}`)
-          .catch(() => null)
-      )
-    );
+    const partDocs = await fetchChunkDocumentsInBatches(`${DB_KEY}_p_`, envelopeCount, 12);
     const joined = partDocs
       .map((docSnap) => {
         if (!docSnap) return '';
@@ -898,17 +1144,11 @@ const readChunksFromAppwrite = async (parsedMain: any): Promise<any> => {
     }
   }
 
-  // 2. Legacy churchMembers chunking compatibility
+  // 4. Legacy churchMembers chunking compatibility
   const chunkCount = Number(parsedMain?._membersChunkCount || 0);
   if (chunkCount <= 0) return parsedMain;
 
-  const chunkDocs = await Promise.all(
-    Array.from({ length: chunkCount }, (_, idx) =>
-      databases
-        .getDocument(APPWRITE_DATABASE_ID, APPWRITE_COLLECTION_ID, `${DB_KEY}_m_${idx}`)
-        .catch(() => null)
-    )
-  );
+  const chunkDocs = await fetchChunkDocumentsInBatches(`${DB_KEY}_m_`, chunkCount, 12);
 
   const reassembledMembers: any[] = [];
   chunkDocs.forEach((docSnap) => {
@@ -1350,7 +1590,11 @@ export const resetAppwriteRuntimeConfig = (): AppwriteProjectProfile => {
   return profile;
 };
 
-export const syncAppDataToAppwrite = async (data: AppData): Promise<boolean> => {
+let activeAppwriteSyncPromise: Promise<boolean> | null = null;
+let queuedAppwriteSyncData: AppData | null = null;
+let lastCompletedSyncFingerprint = '';
+
+const executeSingleAppwriteSync = async (data: AppData): Promise<boolean> => {
   saveToLocalStorage(data);
 
   if (!isAppwriteDatabaseConfigured()) {
@@ -1362,6 +1606,15 @@ export const syncAppDataToAppwrite = async (data: AppData): Promise<boolean> => 
     };
     activeSubscriptionHooks?.onStatusChange('offline', currentDiagnostic);
     return false;
+  }
+
+  const fingerprint = fastHashString(JSON.stringify({ ...data, _syncMeta: undefined }));
+  if (
+    fingerprint === lastCompletedSyncFingerprint &&
+    currentDiagnostic.status === 'connected'
+  ) {
+    activeSubscriptionHooks?.onStatusChange('connected', currentDiagnostic);
+    return true;
   }
 
   const payload = {
@@ -1377,7 +1630,7 @@ export const syncAppDataToAppwrite = async (data: AppData): Promise<boolean> => 
     const runSyncWithTimeout = async () => {
       await Promise.race([
         writeAppDataToAppwrite(payload),
-        new Promise<void>((_, reject) => setTimeout(() => reject(new Error('timeout')), 35000))
+        new Promise<void>((_, reject) => setTimeout(() => reject(new Error('timeout')), 45000))
       ]);
     };
 
@@ -1408,6 +1661,7 @@ export const syncAppDataToAppwrite = async (data: AppData): Promise<boolean> => 
       }
     }
 
+    lastCompletedSyncFingerprint = fingerprint;
     currentDiagnostic = {
       ...currentDiagnostic,
       status: 'connected',
@@ -1429,6 +1683,29 @@ export const syncAppDataToAppwrite = async (data: AppData): Promise<boolean> => 
     console.warn('Appwrite sync note:', classified.message);
     return false;
   }
+};
+
+export const syncAppDataToAppwrite = async (data: AppData): Promise<boolean> => {
+  saveToLocalStorage(data);
+
+  if (activeAppwriteSyncPromise) {
+    queuedAppwriteSyncData = data;
+    return activeAppwriteSyncPromise;
+  }
+
+  activeAppwriteSyncPromise = (async () => {
+    let latestResult = await executeSingleAppwriteSync(data);
+    while (queuedAppwriteSyncData) {
+      const nextData = queuedAppwriteSyncData;
+      queuedAppwriteSyncData = null;
+      latestResult = await executeSingleAppwriteSync(nextData);
+    }
+    return latestResult;
+  })().finally(() => {
+    activeAppwriteSyncPromise = null;
+  });
+
+  return activeAppwriteSyncPromise;
 };
 
 // ============================================================================

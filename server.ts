@@ -2,6 +2,7 @@ import 'dotenv/config';
 import path from 'node:path';
 import { existsSync } from 'node:fs';
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import nodemailer from 'nodemailer';
 
@@ -682,6 +683,10 @@ const APPWRITE_COLLECTION_ID = cleanServerId(
   process.env.APPWRITE_COLLECTION_ID || process.env.VITE_APPWRITE_COLLECTION_ID,
   '6b19bd2d0039b54a5d42'
 );
+const APPWRITE_BUCKET_ID = cleanServerId(
+  process.env.APPWRITE_BUCKET_ID || process.env.VITE_APPWRITE_BUCKET_ID,
+  '6b1a2d0900101d27b361'
+);
 const APPWRITE_API_KEY = (process.env.APPWRITE_API_KEY || '').trim();
 
 interface BotSectorDef {
@@ -935,17 +940,81 @@ async function loadAppwriteAppData(forceRefresh = false): Promise<AppwriteCached
     const rawDoc = (await resp.json()) as Record<string, any>;
     let root = parseAppwriteDocPayload(rawDoc) || {};
 
-    // Reassemble UTF-8 byte-split envelope chunks if stored in __chunkedPayload format
-    const envelopeChunks = Number(root.__chunkCount || root.chunkCount || 0);
-    if (root.__chunkedPayload === true && envelopeChunks > 0 && envelopeChunks <= 80) {
+    // 1. Reassemble Storage Bucket Snapshot if present (primary fast format)
+    if (root.__bucketSnapshot === true && typeof root.fileId === 'string' && root.fileId) {
+      const snapUrl = `${APPWRITE_ENDPOINT}/storage/buckets/${encodeURIComponent(
+        APPWRITE_BUCKET_ID
+      )}/files/${encodeURIComponent(root.fileId)}/download`;
       const activeHeaders = buildAppwriteHeaders(serverAnonFallbackCookies);
-      const partDocs = await Promise.all(
-        Array.from({ length: envelopeChunks }, (_, idx) =>
-          fetch(`${baseCollectionUrl}/kaleheywet_data_p_${idx}`, { headers: activeHeaders })
-            .then((r) => (r.ok ? r.json() : null))
-            .catch(() => null)
-        )
-      );
+      const snapResp = await fetch(snapUrl, { headers: activeHeaders }).catch(() => null);
+      if (snapResp && snapResp.ok) {
+        const rawBuf = Buffer.from(await snapResp.arrayBuffer());
+        const jsonText =
+          root.compressed === 'gzip'
+            ? gunzipSync(rawBuf).toString('utf8')
+            : rawBuf.toString('utf8');
+        if (jsonText.trim().startsWith('{')) {
+          try {
+            const reassembled = JSON.parse(jsonText);
+            if (reassembled && typeof reassembled === 'object') {
+              root = reassembled as Record<string, any>;
+            }
+          } catch {
+            // keep fallback root
+          }
+        }
+      }
+    }
+
+    // 2. Reassemble gzip-base64 chunked payload if present
+    const gzipChunks = Number(root.__gzipChunkCount || root.chunkCount || 0);
+    if (root.__gzipChunkedPayload === true && gzipChunks > 0 && gzipChunks <= 500) {
+      const activeHeaders = buildAppwriteHeaders(serverAnonFallbackCookies);
+      const partDocs: any[] = [];
+      for (let i = 0; i < gzipChunks; i += 15) {
+        const batch = await Promise.all(
+          Array.from({ length: Math.min(15, gzipChunks - i) }, (_, offset) =>
+            fetch(`${baseCollectionUrl}/kaleheywet_data_g_${i + offset}`, { headers: activeHeaders })
+              .then((r) => (r.ok ? r.json() : null))
+              .catch(() => null)
+          )
+        );
+        partDocs.push(...batch);
+      }
+      const b64 = partDocs
+        .map((pDoc: any) => {
+          const parsedPart = parseAppwriteDocPayload(pDoc);
+          return typeof parsedPart?.data === 'string' ? parsedPart.data : '';
+        })
+        .join('');
+      if (b64) {
+        try {
+          const jsonText = gunzipSync(Buffer.from(b64, 'base64')).toString('utf8');
+          const reassembled = JSON.parse(jsonText);
+          if (reassembled && typeof reassembled === 'object') {
+            root = reassembled as Record<string, any>;
+          }
+        } catch {
+          // keep fallback root
+        }
+      }
+    }
+
+    // 3. Reassemble UTF-8 byte-split envelope chunks if stored in __chunkedPayload format
+    const envelopeChunks = Number(root.__chunkCount || root.chunkCount || 0);
+    if (root.__chunkedPayload === true && envelopeChunks > 0 && envelopeChunks <= 500) {
+      const activeHeaders = buildAppwriteHeaders(serverAnonFallbackCookies);
+      const partDocs: any[] = [];
+      for (let i = 0; i < envelopeChunks; i += 15) {
+        const batch = await Promise.all(
+          Array.from({ length: Math.min(15, envelopeChunks - i) }, (_, offset) =>
+            fetch(`${baseCollectionUrl}/kaleheywet_data_p_${i + offset}`, { headers: activeHeaders })
+              .then((r) => (r.ok ? r.json() : null))
+              .catch(() => null)
+          )
+        );
+        partDocs.push(...batch);
+      }
       const joined = partDocs
         .map((pDoc: any) => {
           const parsedPart = parseAppwriteDocPayload(pDoc);
@@ -2611,7 +2680,7 @@ async function dispatchEmailToAddresses(
 
 const SERVER_BOOT_ID = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
-async function startServer() {
+export function createApiApp(): express.Express {
   const app = express();
 
   // Same-origin Appwrite REST proxy (avoids browser 403 general_unknown_origin / CORS blocks on preview domains)
@@ -2662,7 +2731,7 @@ async function startServer() {
       }
 
       const controller = new AbortController();
-      const timeoutHandle = setTimeout(() => controller.abort(), 25_000);
+      const timeoutHandle = setTimeout(() => controller.abort(), 45_000);
 
       try {
         const hasBody =
@@ -3262,6 +3331,12 @@ async function startServer() {
     });
   });
 
+  return app;
+}
+
+async function startServer() {
+  const app = createApiApp();
+
   if (!isProduction) {
     process.env.DISABLE_HMR ??= 'true';
     const { createServer: createViteServer } = await import('vite');
@@ -3306,7 +3381,10 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+const isVercelRuntime = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+if (!isVercelRuntime) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}
